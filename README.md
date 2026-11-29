@@ -90,7 +90,6 @@ Benefit Plan.
 ## openIMIS Modules Dependencies
 - core
 
-
 ## Enabling Python Workflows
 Module comes with simple workflows for individual data upload. 
 They should be used for the development purposes, not in production environment. 
