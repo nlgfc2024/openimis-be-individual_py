@@ -89,6 +89,11 @@ def _is_primary_recipient_payment_column(column):
     }
 
 
+def _is_export_request(info):
+    """Exports return a scalar filename, so GraphQL relation optimization is unnecessary."""
+    return str(getattr(info, "field_name", "")).endswith("Export")
+
+
 class Query(ExportableQueryMixin, graphene.ObjectType):
     export_patches = {
         'group': [
@@ -383,6 +388,8 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
                 query,
             )
 
+        if _is_export_request(info):
+            return query
         return gql_optimizer.query(query, info)
 
     def resolve_individual_history(self, info, **kwargs):
@@ -627,6 +634,8 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
                 custom_filters,
                 query
             )
+        if _is_export_request(info):
+            return query
         return gql_optimizer.query(query, info)
 
     def resolve_group_history(self, info, **kwargs):

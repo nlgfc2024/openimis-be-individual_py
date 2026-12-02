@@ -464,6 +464,30 @@ class IndividualGQLQueryTest(IndividualGQLTestCase):
             [str(self.group_a.uuid)],
         )
 
+    def test_group_export_with_primary_recipient_data(self):
+        self.group_individual_a.json_ext = {"primary_worker": True}
+        self.group_individual_a.save(username=self.admin_user.username)
+        self.group_a.json_ext = {**(self.group_a.json_ext or {}), "validation_status": "VERIFIED"}
+        self.group_a.save(username=self.admin_user.username)
+        self.individual_a.json_ext = {
+            **(self.individual_a.json_ext or {}),
+            "validation_status": "VERIFIED",
+        }
+        self.individual_a.save(username=self.admin_user.username)
+
+        response = self.query(
+            '''query {
+              groupExport(
+                includePrimaryRecipientData: true,
+                primaryRecipientOnly: true,
+                fields: ["code", "primaryRecipientFullName"],
+                fieldsColumns: "{}"
+              )
+            }''',
+            headers={"HTTP_AUTHORIZATION": f"Bearer {self.admin_token}"},
+        )
+        self.assertResponseNoErrors(response)
+
     def test_group_query_household_filters(self):
         self.group_a.json_ext = {
             **(self.group_a.json_ext or {}),
