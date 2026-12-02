@@ -114,7 +114,12 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
 
     @classmethod
     def create_export_function(cls, field_name):
-        super().create_export_function(field_name)
+        # The combined application schema also includes Social Protection's
+        # export mixin. Its exporter is designed for beneficiary querysets;
+        # using it for ``group`` makes a Group queryset look for an
+        # ``individual`` relation. Bind Individual exports directly to the
+        # generic Core exporter instead.
+        ExportableQueryMixin.create_export_function.__func__(cls, field_name)
         resolver_name = f"resolve_{field_name}_export"
         export_resolver = getattr(cls, resolver_name)
 
