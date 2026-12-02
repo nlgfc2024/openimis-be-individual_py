@@ -15,6 +15,10 @@ def process_update_valid_individuals_workflow(user_uuid, upload_uuid, accepted=N
         _validate_kyc_details_file(service.df)
     else:
         service.validate_dataframe_headers(True)
+    if is_kyc_details_upload(upload_uuid):
+        # Re-check the current household and selected primary recipient at
+        # approval time; neither validation nor an older KYC submission wins.
+        IndividualImportService(user).validate_payment_details_upload(upload_uuid)
     if isinstance(accepted, list):
         service.execute(upload_sql_partial, [upload_uuid, user_uuid, accepted])
     else:

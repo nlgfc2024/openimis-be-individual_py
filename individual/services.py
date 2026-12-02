@@ -1241,8 +1241,23 @@ class IndividualImportService:
             source_id = row.get("id")
             if source_id:
                 source = IndividualDataSource.objects.filter(id=source_id, is_deleted=False).first()
-                if source and _import_text((source.json_ext or {}).get("ID")) != str(recipient.id):
-                    source.json_ext = {**(source.json_ext or {}), "ID": str(recipient.id)}
+                if source:
+                    from household_validation.models import HouseholdValidationBatchRow
+
+                    validation_row = (
+                        HouseholdValidationBatchRow.objects.filter(
+                            group_id=group.id,
+                            is_deleted=False,
+                        ).order_by("-date_created").first()
+                    )
+                    linkage = {
+                        "ID": str(recipient.id),
+                        "household_id": str(group.id),
+                        "validation_batch_id": str(validation_row.batch_id) if validation_row else None,
+                        "validation_row_id": str(validation_row.id) if validation_row else None,
+                    }
+                    if any((source.json_ext or {}).get(key) != value for key, value in linkage.items()):
+                        source.json_ext = {**(source.json_ext or {}), **linkage}
                     source.save(user=self.user)
 
     def _find_payment_details_recipients(self, requested_form_numbers):

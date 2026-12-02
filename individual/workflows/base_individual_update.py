@@ -15,6 +15,8 @@ from individual.workflows.utils import DataUpdateWorkflow, PythonWorkflowHandler
 
 logger = logging.getLogger(__name__)
 
+KYC_INTERNAL_LINK_FIELDS = {"household_id", "validation_batch_id", "validation_row_id"}
+
 def process_update_individuals_workflow(user_uuid, upload_uuid):
     _process_update_workflow(user_uuid, upload_uuid)
 
@@ -60,6 +62,7 @@ def _validate_kyc_details_file(dataframe):
         | optional_payment_details_fields()
         | payment_details_context_columns()
         | {"dob", "id", "ID"}
+        | KYC_INTERNAL_LINK_FIELDS
     )
     unexpected_columns = set(dataframe.columns) - allowed_columns
     if unexpected_columns:
