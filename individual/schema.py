@@ -10,7 +10,8 @@ from django.core.files.base import ContentFile
 from django.db.models import Q, OuterRef, Subquery, Value
 from django.db.models.functions import Concat
 from openpyxl import load_workbook
-from openpyxl.styles import Protection
+from openpyxl.styles import Font, PatternFill, Protection
+from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
 from core.custom_filters import CustomFilterWizardStorage
@@ -172,10 +173,15 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
 
     @staticmethod
     def _format_kyc_workbook(export_name):
-        """Protect KYC identity/context fields and constrain the provider."""
+        """Style and protect the KYC workbook consistently with validation."""
         export = ExportableQueryModel.objects.get(name=export_name)
         workbook = load_workbook(export.content.path)
         worksheet = workbook.active
+        header_fill = PatternFill(fill_type="solid", fgColor="D9EAD3")
+        row_fills = (
+            PatternFill(fill_type="solid", fgColor="A9D18E"),
+            PatternFill(fill_type="solid", fgColor="E2F0D9"),
+        )
         locked_headers = {
             "district", "traditional authority", "catchment", "group village head",
             "village", "phase", "household form number", "full name",
@@ -187,12 +193,27 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
             for cell in worksheet[1]
         }
         for cell in worksheet[1]:
+            cell.font = Font(bold=True)
+            cell.fill = header_fill
             cell.protection = Protection(locked=True)
         for header, column in headers.items():
             for row in range(2, worksheet.max_row + 1):
-                worksheet[f"{column}{row}"].protection = Protection(
+                cell = worksheet[f"{column}{row}"]
+                cell.fill = row_fills[(row - 2) % len(row_fills)]
+                cell.protection = Protection(
                     locked=header in locked_headers,
                 )
+
+        worksheet.freeze_panes = "A2"
+        worksheet.auto_filter.ref = worksheet.dimensions
+        for column_index, column_cells in enumerate(worksheet.columns, start=1):
+            width = max(
+                (len(str(cell.value)) if cell.value is not None else 0)
+                for cell in column_cells
+            )
+            worksheet.column_dimensions[get_column_letter(column_index)].width = min(
+                max(width + 2, 12), 32,
+            )
 
         provider_column = next((headers[name] for name in provider_headers if name in headers), None)
         if provider_column:
