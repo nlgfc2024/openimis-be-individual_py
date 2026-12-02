@@ -1,14 +1,20 @@
 import json
+from io import BytesIO
 import graphene
 import graphene_django_optimizer as gql_optimizer
 import pandas as pd
 from django.apps import apps
 from django.contrib.auth.models import AnonymousUser
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.files.base import ContentFile
 from django.db.models import Q, OuterRef, Subquery, Value
 from django.db.models.functions import Concat
+from openpyxl import load_workbook
+from openpyxl.styles import Protection
+from openpyxl.worksheet.datavalidation import DataValidation
 
 from core.custom_filters import CustomFilterWizardStorage
+from core.models import ExportableQueryModel
 from core.gql.export_mixin import ExportableQueryMixin
 from core.schema import OrderedDjangoFilterConnectionField
 from core.services import wait_for_mutation
@@ -143,9 +149,72 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
                     "Group payment details can only be exported for a "
                     "phase-scoped primary-recipient export."
                 )
-            return export_resolver(root, info, **kwargs)
+            export_name = export_resolver(root, info, **kwargs)
+            if (
+                field_name == "group"
+                and primary_recipient_payment_fields
+                and kwargs.get("file_format", "csv").lower() == "xlsx"
+            ):
+                cls._format_kyc_workbook(export_name)
+            return export_name
 
         setattr(cls, resolver_name, guarded_export)
+
+    @staticmethod
+    def _format_kyc_workbook(export_name):
+        """Protect KYC identity/context fields and constrain the provider."""
+        export = ExportableQueryModel.objects.get(name=export_name)
+        workbook = load_workbook(export.content.path)
+        worksheet = workbook.active
+        locked_headers = {
+            "district", "traditional authority", "catchment", "group village head",
+            "village", "phase", "household form number", "full name",
+            "date of birth", "gender",
+        }
+        provider_headers = {"bank / provider", "bank provider", "payment provider", "bank"}
+        headers = {
+            str(cell.value or "").strip().casefold(): cell.column_letter
+            for cell in worksheet[1]
+        }
+        for cell in worksheet[1]:
+            cell.protection = Protection(locked=True)
+        for header, column in headers.items():
+            for row in range(2, worksheet.max_row + 1):
+                worksheet[f"{column}{row}"].protection = Protection(
+                    locked=header in locked_headers,
+                )
+
+        provider_column = next((headers[name] for name in provider_headers if name in headers), None)
+        if provider_column:
+            try:
+                from payroll.models import PaymentProvider
+                providers = list(PaymentProvider.objects.filter(
+                    is_deleted=False, is_active=True,
+                ).order_by("name").values_list("name", flat=True))
+            except (ImportError, LookupError):
+                providers = []
+            if providers:
+                options = workbook.create_sheet("Payment Provider Options")
+                for index, provider in enumerate(providers, start=1):
+                    options.cell(row=index, column=1, value=provider)
+                options.sheet_state = "hidden"
+                validation = DataValidation(
+                    type="list",
+                    formula1=f"'Payment Provider Options'!$A$1:$A${len(providers)}",
+                    allow_blank=True,
+                    showDropDown=False,
+                    showErrorMessage=True,
+                    errorStyle="stop",
+                    errorTitle="Select a payment provider",
+                    error="Select a provider from the list.",
+                )
+                worksheet.add_data_validation(validation)
+                validation.add(f"{provider_column}2:{provider_column}{max(worksheet.max_row, 2)}")
+        worksheet.protection.sheet = True
+        output = BytesIO()
+        workbook.save(output)
+        export.content.save(export.name, ContentFile(output.getvalue()), save=False)
+        export.save(update_fields=["content"])
 
     individual = OrderedDjangoFilterConnectionField(
         IndividualGQLType,
