@@ -634,9 +634,12 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
                 custom_filters,
                 query
             )
-        if _is_export_request(info):
-            return query
-        return gql_optimizer.query(query, info)
+        # ``primary_recipient`` is a computed field, not a direct Group
+        # relation. The GraphQL optimizer attempts to join it as
+        # ``Group.individual`` and Django rejects that join. Keep the
+        # explicitly-built queryset and annotations above for both the list
+        # and export paths.
+        return query
 
     def resolve_group_history(self, info, **kwargs):
         filters = append_validity_filter(**kwargs)
