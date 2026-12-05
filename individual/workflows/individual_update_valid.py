@@ -3,6 +3,7 @@ import logging
 from core.models import User
 from individual.workflows.utils import SqlProcedurePythonWorkflow
 from individual.services import IndividualImportService
+from individual.models import IndividualDataSource
 from individual.workflows.base_individual_update import _validate_kyc_details_file, is_kyc_details_upload
 
 logger = logging.getLogger(__name__)
@@ -12,7 +13,35 @@ def process_update_valid_individuals_workflow(user_uuid, upload_uuid, accepted=N
     user = User.objects.get(id=user_uuid)
     service = SqlProcedurePythonWorkflow(upload_uuid, user_uuid, accepted)
     if is_kyc_details_upload(upload_uuid):
-        _validate_kyc_details_file(service.df)
+        if not isinstance(accepted, list):
+            accepted = list(
+                IndividualDataSource.objects.filter(
+                    upload_id=upload_uuid,
+                    is_deleted=False,
+                    validations__validation_errors=[],
+                ).values_list("id", flat=True)
+            )
+        if accepted:
+            accepted_ids = {str(source_id) for source_id in accepted}
+            accepted_dataframe = service.df[
+                service.df["id"].astype(str).isin(accepted_ids)
+            ]
+            _validate_kyc_details_file(accepted_dataframe)
+        # Re-check the current household and selected primary recipient at
+        # approval time; neither validation nor an older KYC submission wins.
+        validated_rows = IndividualImportService(user).validate_payment_details_upload(
+            upload_uuid,
+            accepted,
+        ) or []
+        scope_error_ids = {
+            str(field_validation["row"].get("id"))
+            for field_validation in validated_rows
+            if field_validation.get("scope_error")
+        }
+        accepted = [
+            source_id for source_id in accepted
+            if str(source_id) not in scope_error_ids
+        ]
     else:
         service.validate_dataframe_headers(True)
     if isinstance(accepted, list):

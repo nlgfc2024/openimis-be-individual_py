@@ -2,11 +2,13 @@ import json
 import uuid
 import zipfile
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pandas as pd
 from django.test import SimpleTestCase, TestCase
 from openpyxl import Workbook
+from openpyxl import load_workbook
 
 from core.models import Role
 from individual.models import (
@@ -36,9 +38,69 @@ from individual.services import (
 from individual.tests.test_helpers import create_test_interactive_user
 from individual.utils import load_dataframe
 from individual.workflows.base_individual_update import _validate_kyc_details_file
+from individual.workflows.individual_update_valid import process_update_valid_individuals_workflow, upload_sql_partial
 
 
 class PaymentDetailsExcelLoaderTests(SimpleTestCase):
+    def test_kyc_export_formatter_uses_storage_open_and_export_field_order(self):
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.append([
+            "Localized name",
+            "Localized identifier",
+            "Localized account number",
+            "Localized account name",
+            "Localized provider",
+        ])
+        worksheet.append(["Alice Recipient", "NID-001", "00123", "Alice", "Provider"])
+        original = BytesIO()
+        workbook.save(original)
+
+        class ExportContent:
+            name = "kyc.xlsx"
+
+            def __init__(self):
+                self.saved = None
+                self.storage = SimpleNamespace(delete=lambda name: None)
+
+            def open(self, mode):
+                return BytesIO(original.getvalue())
+
+            def save(self, name, content, save=False):
+                self.name = name
+                self.saved = content.read()
+
+        content = ExportContent()
+        export = SimpleNamespace(
+            name="kyc.xlsx",
+            content=content,
+            save=lambda **kwargs: None,
+        )
+        export_fields = [
+            "primary_recipient_full_name",
+            "primary_recipient_national_id",
+            "primary_recipient_account_number",
+            "primary_recipient_account_name",
+            "primary_recipient_bank",
+        ]
+
+        with patch("individual.schema.ExportableQueryModel.objects.get", return_value=export), \
+                patch("individual.schema.apps.is_installed", return_value=False):
+            from individual.schema import Query
+
+            Query._format_kyc_workbook("kyc.xlsx", export_fields)
+
+        formatted = load_workbook(BytesIO(content.saved))
+        worksheet = formatted.active
+        self.assertTrue(worksheet["A2"].protection.locked)
+        for column in "BCDE":
+            self.assertFalse(worksheet[f"{column}2"].protection.locked)
+        self.assertTrue(worksheet.protection.sheet)
+        self.assertFalse(worksheet.protection.autoFilter)
+        self.assertFalse(worksheet.protection.sort)
+        self.assertFalse(worksheet.protection.formatColumns)
+        self.assertEqual(worksheet.auto_filter.ref, "A1:E2")
+
     def test_kyc_columns_and_aliases_follow_module_configuration(self):
         config = {
             "payment_fields": ["account_number"],
@@ -322,6 +384,143 @@ class PaymentDetailsImportTests(TestCase):
     def _validate(self, upload, sources):
         dataframe = load_dataframe(sources)
         return IndividualImportService(self.user)._validate_possible_individuals(dataframe, upload.id)
+
+    def test_approval_recheck_is_limited_to_accepted_rows_and_does_not_save_scope_errors(self):
+        upload, sources = self._create_upload([{}, {}])
+        sources[0].validations = {"validation_errors": [], "validation_warnings": []}
+        sources[0].save(user=self.user)
+        sources[1].validations = {"validation_errors": [], "validation_warnings": []}
+        sources[1].save(user=self.user)
+
+        def find_recipients(form_numbers, enforce_user_scope=True):
+            if enforce_user_scope:
+                return {}
+            return {
+                str(form_number).strip().casefold(): [(self.group, self.recipient)]
+                for form_number in form_numbers
+            }
+
+        with patch.object(
+            IndividualImportService,
+            "_find_payment_details_recipients",
+            side_effect=find_recipients,
+        ):
+            validated = IndividualImportService(self.user).validate_payment_details_upload(
+                upload.id,
+                [sources[1].id],
+            )
+
+        sources[0].refresh_from_db()
+        sources[1].refresh_from_db()
+        self.assertEqual(len(validated), 1)
+        self.assertEqual(
+            sources[0].validations,
+            {"validation_errors": [], "validation_warnings": []},
+        )
+        self.assertFalse(validated[0]["validations"]["payment_details_form_number"]["success"])
+        self.assertNotIn("permitted district", str(sources[1].validations))
+
+    def test_unknown_household_error_is_saved_during_approval_recheck(self):
+        upload, sources = self._create_upload([{"form_number": "UNKNOWN-FORM"}])
+
+        with patch.object(
+            IndividualImportService,
+            "_find_payment_details_recipients",
+            return_value={},
+        ):
+            validated = IndividualImportService(self.user).validate_payment_details_upload(
+                upload.id,
+                [sources[0].id],
+            )
+
+        sources[0].refresh_from_db()
+        self.assertFalse(validated[0].get("scope_error"))
+        self.assertIn(
+            "permitted district",
+            sources[0].validations["validation_errors"][0]["note"],
+        )
+
+    def test_approval_recheck_without_selection_uses_only_prevalidated_rows(self):
+        upload, sources = self._create_upload([{}, {}])
+        sources[0].validations = {"validation_errors": [], "validation_warnings": []}
+        sources[0].save(user=self.user)
+        sources[1].validations = {
+            "validation_errors": [{"field_name": "account_number", "note": "invalid"}],
+            "validation_warnings": [],
+        }
+        sources[1].save(user=self.user)
+
+        with patch.object(
+            IndividualImportService,
+            "_find_payment_details_recipients",
+            return_value={},
+        ):
+            validated = IndividualImportService(self.user).validate_payment_details_upload(upload.id)
+
+        self.assertEqual(
+            [str(row["row"]["id"]) for row in validated],
+            [str(sources[0].id)],
+        )
+
+    def test_kyc_recheck_does_not_save_source_when_linkage_is_unchanged(self):
+        upload, sources = self._create_upload([{}])
+        self._validate(upload, sources)
+
+        with patch.object(IndividualDataSource, "save") as save:
+            IndividualImportService(self.user).validate_payment_details_upload(
+                upload.id,
+                [sources[0].id],
+            )
+
+        save.assert_not_called()
+
+    def test_kyc_source_uses_validation_link_ids_from_upload(self):
+        batch_id = uuid.uuid4()
+        row_id = uuid.uuid4()
+        upload, sources = self._create_upload([{
+            "household_id": str(self.group.id),
+            "validation_batch_id": str(batch_id),
+            "validation_row_id": str(row_id),
+        }])
+
+        self._validate(upload, sources)
+        sources[0].refresh_from_db()
+
+        self.assertEqual(sources[0].json_ext["household_id"], str(self.group.id))
+        self.assertEqual(sources[0].json_ext["validation_batch_id"], str(batch_id))
+        self.assertEqual(sources[0].json_ext["validation_row_id"], str(row_id))
+
+    def test_approval_workflow_excludes_scope_errors_from_accepted_rows(self):
+        upload, sources = self._create_upload([{}, {}])
+        accepted = [sources[0].id, sources[1].id]
+
+        with patch("individual.workflows.individual_update_valid.User.objects.get", return_value=self.user), \
+                patch("individual.workflows.individual_update_valid.SqlProcedurePythonWorkflow") as workflow_class, \
+                patch("individual.workflows.individual_update_valid.IndividualImportService") as import_service_class, \
+                patch("individual.workflows.individual_update_valid.is_kyc_details_upload", return_value=True), \
+                patch("individual.workflows.individual_update_valid._validate_kyc_details_file"):
+            workflow_class.return_value.df = pd.DataFrame({
+                "id": [str(source_id) for source_id in accepted],
+            })
+            import_service_class.return_value.validate_payment_details_upload.return_value = [
+                {"row": {"id": str(sources[0].id)}},
+                {"row": {"id": str(sources[1].id)}, "scope_error": True},
+            ]
+
+            process_update_valid_individuals_workflow(
+                self.user.id,
+                upload.id,
+                accepted,
+            )
+
+        import_service_class.return_value.validate_payment_details_upload.assert_called_once_with(
+            upload.id,
+            accepted,
+        )
+        workflow_class.return_value.execute.assert_called_once_with(
+            upload_sql_partial,
+            [upload.id, self.user.id, [sources[0].id]],
+        )
 
     def test_matching_nid_accepts_payment_details_and_records_name_warning(self):
         upload, sources = self._create_upload([{}])

@@ -1,14 +1,19 @@
 import json
+from io import BytesIO
 import graphene
 import graphene_django_optimizer as gql_optimizer
 import pandas as pd
 from django.apps import apps
 from django.contrib.auth.models import AnonymousUser
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.files.base import ContentFile
 from django.db.models import Q, OuterRef, Subquery, Value
 from django.db.models.functions import Concat
+from openpyxl import load_workbook
 
 from core.custom_filters import CustomFilterWizardStorage
+from core.excel import add_list_validation, create_options_sheet, format_protected_worksheet
+from core.models import ExportableQueryModel
 from core.gql.export_mixin import ExportableQueryMixin
 from core.schema import OrderedDjangoFilterConnectionField
 from core.services import wait_for_mutation
@@ -83,6 +88,11 @@ def _is_primary_recipient_payment_column(column):
     }
 
 
+def _is_export_request(info):
+    """Exports return a scalar filename, so GraphQL relation optimization is unnecessary."""
+    return str(getattr(info, "field_name", "")).endswith("Export")
+
+
 class Query(ExportableQueryMixin, graphene.ObjectType):
     export_patches = {
         'group': [
@@ -103,7 +113,12 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
 
     @classmethod
     def create_export_function(cls, field_name):
-        super().create_export_function(field_name)
+        # The combined application schema also includes Social Protection's
+        # export mixin. Its exporter is designed for beneficiary querysets;
+        # using it for ``group`` makes a Group queryset look for an
+        # ``individual`` relation. Bind Individual exports directly to the
+        # generic Core exporter instead.
+        ExportableQueryMixin.create_export_function.__func__(cls, field_name)
         resolver_name = f"resolve_{field_name}_export"
         export_resolver = getattr(cls, resolver_name)
 
@@ -143,9 +158,70 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
                     "Group payment details can only be exported for a "
                     "phase-scoped primary-recipient export."
                 )
-            return export_resolver(root, info, **kwargs)
+            export_name = export_resolver(root, info, **kwargs)
+            if (
+                field_name == "group"
+                and primary_recipient_payment_fields
+                and kwargs.get("file_format", "csv").lower() == "xlsx"
+            ):
+                cls._format_kyc_workbook(export_name, normalized_fields)
+            return export_name
 
         setattr(cls, resolver_name, guarded_export)
+
+    @staticmethod
+    def _format_kyc_workbook(export_name, export_fields):
+        """Style and protect the KYC workbook using its stable export fields."""
+        export = ExportableQueryModel.objects.get(name=export_name)
+        with export.content.open("rb") as source:
+            workbook = load_workbook(source)
+        worksheet = workbook.active
+        editable_fields = {
+            index
+            for index, field in enumerate(export_fields, start=1)
+            if field == "primary_recipient_national_id"
+            or _is_primary_recipient_payment_column(field)
+        }
+        format_protected_worksheet(
+            worksheet,
+            editable_column_indices=editable_fields,
+        )
+
+        provider_column_index = next(
+            (
+                index
+                for index, field in enumerate(export_fields, start=1)
+                if field.endswith("_bank")
+            ),
+            None,
+        )
+        if provider_column_index:
+            if apps.is_installed("payroll"):
+                payment_provider_model = apps.get_model("payroll", "PaymentProvider")
+                providers = list(payment_provider_model.objects.filter(
+                    is_deleted=False, is_active=True,
+                ).order_by("name").values_list("name", flat=True))
+                provider_formula = create_options_sheet(
+                    workbook,
+                    "Payment Provider Options",
+                    providers,
+                )
+                add_list_validation(
+                    worksheet,
+                    provider_column_index,
+                    provider_formula,
+                    allow_blank=True,
+                    error_title="Select a payment provider",
+                    error="Select a provider from the list.",
+                )
+
+        output = BytesIO()
+        workbook.save(output)
+        previous_name = export.content.name
+        export.content.save(export.name, ContentFile(output.getvalue()), save=False)
+        export.save(update_fields=["content"])
+        if previous_name != export.content.name:
+            export.content.storage.delete(previous_name)
 
     individual = OrderedDjangoFilterConnectionField(
         IndividualGQLType,
@@ -314,6 +390,8 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
                 query,
             )
 
+        if _is_export_request(info):
+            return query
         return gql_optimizer.query(query, info)
 
     def resolve_individual_history(self, info, **kwargs):
@@ -558,6 +636,8 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
                 custom_filters,
                 query
             )
+        if _is_export_request(info):
+            return query
         return gql_optimizer.query(query, info)
 
     def resolve_group_history(self, info, **kwargs):
