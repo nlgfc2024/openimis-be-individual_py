@@ -10,11 +10,9 @@ from django.core.files.base import ContentFile
 from django.db.models import Q, OuterRef, Subquery, Value
 from django.db.models.functions import Concat
 from openpyxl import load_workbook
-from openpyxl.styles import Font, PatternFill, Protection
-from openpyxl.utils import get_column_letter
-from openpyxl.worksheet.datavalidation import DataValidation
 
 from core.custom_filters import CustomFilterWizardStorage
+from core.excel import add_list_validation, create_options_sheet, format_protected_worksheet
 from core.models import ExportableQueryModel
 from core.gql.export_mixin import ExportableQueryMixin
 from core.schema import OrderedDjangoFilterConnectionField
@@ -166,86 +164,64 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
                 and primary_recipient_payment_fields
                 and kwargs.get("file_format", "csv").lower() == "xlsx"
             ):
-                cls._format_kyc_workbook(export_name)
+                cls._format_kyc_workbook(export_name, normalized_fields)
             return export_name
 
         setattr(cls, resolver_name, guarded_export)
 
     @staticmethod
-    def _format_kyc_workbook(export_name):
-        """Style and protect the KYC workbook consistently with validation."""
+    def _format_kyc_workbook(export_name, export_fields):
+        """Style and protect the KYC workbook using its stable export fields."""
         export = ExportableQueryModel.objects.get(name=export_name)
-        workbook = load_workbook(export.content.path)
+        with export.content.open("rb") as source:
+            workbook = load_workbook(source)
         worksheet = workbook.active
-        header_fill = PatternFill(fill_type="solid", fgColor="D9EAD3")
-        row_fills = (
-            PatternFill(fill_type="solid", fgColor="A9D18E"),
-            PatternFill(fill_type="solid", fgColor="E2F0D9"),
+        editable_fields = {
+            index
+            for index, field in enumerate(export_fields, start=1)
+            if field == "primary_recipient_national_id"
+            or _is_primary_recipient_payment_column(field)
+        }
+        format_protected_worksheet(
+            worksheet,
+            editable_column_indices=editable_fields,
         )
-        locked_headers = {
-            "district", "traditional authority", "catchment", "group village head",
-            "village", "phase", "household form number", "full name",
-            "date of birth", "gender",
-        }
-        provider_headers = {"bank / provider", "bank provider", "payment provider", "bank"}
-        headers = {
-            str(cell.value or "").strip().casefold(): cell.column_letter
-            for cell in worksheet[1]
-        }
-        for cell in worksheet[1]:
-            cell.font = Font(bold=True)
-            cell.fill = header_fill
-            cell.protection = Protection(locked=True)
-        for header, column in headers.items():
-            for row in range(2, worksheet.max_row + 1):
-                cell = worksheet[f"{column}{row}"]
-                cell.fill = row_fills[(row - 2) % len(row_fills)]
-                cell.protection = Protection(
-                    locked=header in locked_headers,
-                )
 
-        worksheet.freeze_panes = "A2"
-        worksheet.auto_filter.ref = worksheet.dimensions
-        for column_index, column_cells in enumerate(worksheet.columns, start=1):
-            width = max(
-                (len(str(cell.value)) if cell.value is not None else 0)
-                for cell in column_cells
-            )
-            worksheet.column_dimensions[get_column_letter(column_index)].width = min(
-                max(width + 2, 12), 32,
-            )
-
-        provider_column = next((headers[name] for name in provider_headers if name in headers), None)
-        if provider_column:
-            try:
-                from payroll.models import PaymentProvider
-                providers = list(PaymentProvider.objects.filter(
+        provider_column_index = next(
+            (
+                index
+                for index, field in enumerate(export_fields, start=1)
+                if field.endswith("_bank")
+            ),
+            None,
+        )
+        if provider_column_index:
+            if apps.is_installed("payroll"):
+                payment_provider_model = apps.get_model("payroll", "PaymentProvider")
+                providers = list(payment_provider_model.objects.filter(
                     is_deleted=False, is_active=True,
                 ).order_by("name").values_list("name", flat=True))
-            except (ImportError, LookupError):
-                providers = []
-            if providers:
-                options = workbook.create_sheet("Payment Provider Options")
-                for index, provider in enumerate(providers, start=1):
-                    options.cell(row=index, column=1, value=provider)
-                options.sheet_state = "hidden"
-                validation = DataValidation(
-                    type="list",
-                    formula1=f"'Payment Provider Options'!$A$1:$A${len(providers)}",
+                provider_formula = create_options_sheet(
+                    workbook,
+                    "Payment Provider Options",
+                    providers,
+                )
+                add_list_validation(
+                    worksheet,
+                    provider_column_index,
+                    provider_formula,
                     allow_blank=True,
-                    showDropDown=False,
-                    showErrorMessage=True,
-                    errorStyle="stop",
-                    errorTitle="Select a payment provider",
+                    error_title="Select a payment provider",
                     error="Select a provider from the list.",
                 )
-                worksheet.add_data_validation(validation)
-                validation.add(f"{provider_column}2:{provider_column}{max(worksheet.max_row, 2)}")
-        worksheet.protection.sheet = True
+
         output = BytesIO()
         workbook.save(output)
+        previous_name = export.content.name
         export.content.save(export.name, ContentFile(output.getvalue()), save=False)
         export.save(update_fields=["content"])
+        if previous_name != export.content.name:
+            export.content.storage.delete(previous_name)
 
     individual = OrderedDjangoFilterConnectionField(
         IndividualGQLType,
@@ -660,12 +636,9 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
                 custom_filters,
                 query
             )
-        # ``primary_recipient`` is a computed field, not a direct Group
-        # relation. The GraphQL optimizer attempts to join it as
-        # ``Group.individual`` and Django rejects that join. Keep the
-        # explicitly-built queryset and annotations above for both the list
-        # and export paths.
-        return query
+        if _is_export_request(info):
+            return query
+        return gql_optimizer.query(query, info)
 
     def resolve_group_history(self, info, **kwargs):
         filters = append_validity_filter(**kwargs)
