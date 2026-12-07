@@ -10,7 +10,7 @@ from django.test import SimpleTestCase, TestCase
 from openpyxl import Workbook
 from openpyxl import load_workbook
 
-from core.models import Role
+from core.models import Language, Role
 from individual.models import (
     Group,
     GroupIndividual,
@@ -322,10 +322,17 @@ class PaymentDetailsExcelLoaderTests(SimpleTestCase):
 class PaymentDetailsImportTests(TestCase):
     @classmethod
     def setUpTestData(cls):
+        Language.objects.get_or_create(code="en", defaults={"name": "English"})
         admin_role = Role.objects.filter(is_system=64, *Role.filter_validity()).first()
+        if admin_role is None:
+            admin_role = Role.objects.create(
+                name="Payment details test admin",
+                is_system=64,
+                is_blocked=False,
+            )
         cls.user = create_test_interactive_user(
             username=f"paydet-{uuid.uuid4().hex[:8]}",
-            roles=[admin_role.id] if admin_role else [],
+            roles=[admin_role.id],
         )
         cls.recipient = Individual(
             first_name="Alice",
@@ -473,6 +480,64 @@ class PaymentDetailsImportTests(TestCase):
             )
 
         save.assert_not_called()
+
+    def test_recheck_does_not_rewrite_id_when_primary_worker_changes(self):
+        upload, sources = self._create_upload([{}])
+        self._validate(upload, sources)
+        sources[0].refresh_from_db()
+        original_linkage = sources[0].json_ext.copy()
+
+        self.membership.json_ext = {"primary_worker": False}
+        self.membership.save(user=self.user)
+        new_recipient = Individual(
+            first_name="Bob",
+            last_name="New",
+            dob="1985-01-01",
+            json_ext={"form_number": "F-001"},
+        )
+        new_recipient.save(user=self.user)
+        GroupIndividual(
+            group=self.group,
+            individual=new_recipient,
+            json_ext={"primary_worker": True},
+        ).save(user=self.user)
+        self.group.json_ext["validation_status"] = "VERIFIED"
+        self.group.save(user=self.user)
+
+        for _ in range(2):
+            validated = IndividualImportService(self.user).validate_payment_details_upload(
+                upload.id,
+                [sources[0].id],
+            )
+            sources[0].refresh_from_db()
+            self.assertFalse(validated[0]["validations"]["payment_details_ID"]["success"])
+            self.assertEqual(validated[0]["row"]["ID"], str(self.recipient.id))
+            self.assertEqual(sources[0].json_ext, original_linkage)
+            self.assertTrue(sources[0].validations["validation_errors"])
+
+    def test_invalid_kyc_does_not_fill_recipient_id(self):
+        upload, sources = self._create_upload([{
+            "ID": "",
+            "account_number": "123 456",
+        }])
+        original_linkage = sources[0].json_ext.copy()
+
+        validated, _ = self._validate(upload, sources)
+        sources[0].refresh_from_db()
+
+        self.assertFalse(validated[0]["validations"]["payment_details_account_number"]["success"])
+        self.assertEqual(validated[0]["row"]["ID"], "")
+        self.assertEqual(sources[0].json_ext, original_linkage)
+
+    def test_valid_kyc_with_warning_fills_recipient_id(self):
+        upload, sources = self._create_upload([{"ID": ""}])
+
+        validated, _ = self._validate(upload, sources)
+        sources[0].refresh_from_db()
+
+        self.assertTrue(validated[0]["validations"]["payment_details_first_name_warning"]["warning"])
+        self.assertEqual(validated[0]["row"]["ID"], str(self.recipient.id))
+        self.assertEqual(sources[0].json_ext["ID"], str(self.recipient.id))
 
     def test_kyc_source_uses_validation_link_ids_from_upload(self):
         batch_id = uuid.uuid4()

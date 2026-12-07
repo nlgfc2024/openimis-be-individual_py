@@ -1272,37 +1272,39 @@ class IndividualImportService:
             if submitted_id and submitted_id.casefold() != str(recipient.id).casefold():
                 reject("ID", "The supplied Individual ID does not match the primary recipient for this form_number.")
 
+            has_errors = any(
+                not value.get("success", False) and not value.get("warning")
+                for value in validations.values()
+            )
+            if has_errors:
+                continue
+
             current_primary = current_primary_by_group.get(group.id)
             current_individual = current_primary.individual if current_primary else None
             if current_individual is None or current_individual.id != recipient.id:
-                has_errors = any(
-                    not value.get("success", False) and not value.get("warning")
-                    for value in validations.values()
+                old_recipient = (
+                    _recipient_identity_summary(current_individual)
+                    if current_individual else None
                 )
-                if not has_errors:
-                    old_recipient = (
-                        _recipient_identity_summary(current_individual)
-                        if current_individual else None
-                    )
-                    new_recipient = _recipient_identity_summary(
-                        recipient,
-                        national_id=nid,
-                    )
-                    old_name = old_recipient["name"] if old_recipient else "No current primary recipient"
-                    validations["primary_recipient_change"] = {
-                        "field_name": "primary_recipient",
-                        "success": True,
-                        "warning": True,
-                        "note": (
-                            "Approval will change the primary recipient from "
-                            f"{old_name} to {new_recipient['name']}."
-                        ),
-                        "details": {
-                            "form_number": form_number,
-                            "current_recipient": old_recipient,
-                            "proposed_recipient": new_recipient,
-                        },
-                    }
+                new_recipient = _recipient_identity_summary(
+                    recipient,
+                    national_id=nid,
+                )
+                old_name = old_recipient["name"] if old_recipient else "No current primary recipient"
+                validations["primary_recipient_change"] = {
+                    "field_name": "primary_recipient",
+                    "success": True,
+                    "warning": True,
+                    "note": (
+                        "Approval will change the primary recipient from "
+                        f"{old_name} to {new_recipient['name']}."
+                    ),
+                    "details": {
+                        "form_number": form_number,
+                        "current_recipient": old_recipient,
+                        "proposed_recipient": new_recipient,
+                    },
+                }
 
             row["ID"] = str(recipient.id)
             source_id = row.get("id")
