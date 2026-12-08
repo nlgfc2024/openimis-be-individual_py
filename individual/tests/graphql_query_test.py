@@ -1,10 +1,14 @@
 import json
+from types import SimpleNamespace
+from unittest.mock import patch
+
 from individual.tests.test_helpers import (
     create_individual,
     create_group,
     create_group_with_individual,
     IndividualGQLTestCase,
 )
+from individual.schema import Query
 from individual.models import GroupIndividual
 from location.test_helpers import create_test_village
 
@@ -37,6 +41,26 @@ class IndividualGQLQueryTest(IndividualGQLTestCase):
             group_override={'location': cls.village_b},
             individual_override={'location': cls.village_b},
         )
+
+    def test_group_query_optimizes_list_but_not_export(self):
+        list_info = SimpleNamespace(
+            field_name="group",
+            context=SimpleNamespace(user=self.admin_user),
+        )
+        export_info = SimpleNamespace(
+            field_name="groupExport",
+            context=SimpleNamespace(user=self.admin_user),
+        )
+
+        with patch("individual.schema.gql_optimizer.query", return_value="optimized") as optimize:
+            self.assertEqual(Query.resolve_group(None, list_info), "optimized")
+            optimize.assert_called_once()
+
+        with patch("individual.schema.gql_optimizer.query", return_value="optimized") as optimize:
+            queryset = Query.resolve_group(None, export_info)
+
+        self.assertNotEqual(queryset, "optimized")
+        optimize.assert_not_called()
 
     def test_group_query_general_permission(self):
         date_created = str(self.group_a.date_created).replace(' ', 'T')
@@ -463,6 +487,46 @@ class IndividualGQLQueryTest(IndividualGQLTestCase):
             [edge["node"]["uuid"] for edge in content["data"]["group"]["edges"]],
             [str(self.group_a.uuid)],
         )
+
+    def test_group_export_with_primary_recipient_data(self):
+        self.group_individual_a.json_ext = {"primary_worker": True}
+        self.group_individual_a.save(username=self.admin_user.username)
+        self.group_a.json_ext = {**(self.group_a.json_ext or {}), "validation_status": "VERIFIED"}
+        self.group_a.save(username=self.admin_user.username)
+        self.individual_a.json_ext = {
+            **(self.individual_a.json_ext or {}),
+            "validation_status": "VERIFIED",
+        }
+        self.individual_a.save(username=self.admin_user.username)
+
+        response = self.query(
+            '''query {
+              groupExport(
+                includePrimaryRecipientData: true,
+                primaryRecipientOnly: true,
+                fields: ["code", "primaryRecipientFullName"],
+                fieldsColumns: "{}"
+              )
+            }''',
+            headers={"HTTP_AUTHORIZATION": f"Bearer {self.admin_token}"},
+        )
+        self.assertResponseNoErrors(response)
+
+    def test_group_query_with_primary_recipient(self):
+        self.group_individual_a.json_ext = {"primary_worker": True}
+        self.group_individual_a.save(username=self.admin_user.username)
+        self.group_a.json_ext = {**(self.group_a.json_ext or {}), "validation_status": "VERIFIED"}
+        self.group_a.save(username=self.admin_user.username)
+
+        response = self.query(
+            '''query {
+              group(first: 10) {
+                edges { node { code primaryRecipient { firstName } } }
+              }
+            }''',
+            headers={"HTTP_AUTHORIZATION": f"Bearer {self.admin_token}"},
+        )
+        self.assertResponseNoErrors(response)
 
     def test_group_query_household_filters(self):
         self.group_a.json_ext = {

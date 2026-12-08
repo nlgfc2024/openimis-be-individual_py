@@ -942,15 +942,29 @@ class IndividualImportService:
         )
         return {'success': True, 'data': validated_dataframe, 'summary_invalid_items': invalid_items}
 
-    def validate_payment_details_upload(self, upload_id):
-        sources = list(IndividualDataSource.objects.filter(upload_id=upload_id, is_deleted=False))
+    def validate_payment_details_upload(self, upload_id, accepted=None):
+        source_query = IndividualDataSource.objects.filter(
+            upload_id=upload_id,
+            is_deleted=False,
+        )
+        if isinstance(accepted, list):
+            source_query = source_query.filter(id__in=accepted)
+        else:
+            source_query = source_query.filter(validations__validation_errors=[])
+        sources = list(source_query)
+        if not sources:
+            return []
         if not any(
             has_payment_details_columns((source.json_ext or {}).keys())
             for source in sources
         ):
             return
         dataframe = load_dataframe(sources)
-        validated_dataframe, _ = self._validate_possible_individuals(dataframe, upload_id)
+        validated_dataframe, _ = self._validate_possible_individuals(
+            dataframe,
+            upload_id,
+            persist_scope_errors=False,
+        )
         return validated_dataframe
 
     def synchronize_data_for_reporting(self, upload_id: uuid):
@@ -1034,7 +1048,12 @@ class IndividualImportService:
 
         return validated_dataframe
 
-    def _validate_possible_individuals(self, dataframe: DataFrame, upload_id: uuid):
+    def _validate_possible_individuals(
+        self,
+        dataframe: DataFrame,
+        upload_id: uuid,
+        persist_scope_errors=True,
+    ):
         schema_dict = json.loads(IndividualConfig.individual_schema)
         properties = schema_dict.get("properties", {})
 
@@ -1070,12 +1089,24 @@ class IndividualImportService:
             duplicate_village_name_code_tuples,
         )
 
-        self._validate_payment_details_rows(dataframe, validated_dataframe)
-        self.save_validation_error_in_data_source_bulk(validated_dataframe)
+        self._validate_payment_details_rows(
+            dataframe,
+            validated_dataframe,
+            detect_scope_errors=not persist_scope_errors,
+        )
+        self.save_validation_error_in_data_source_bulk(
+            validated_dataframe,
+            persist_scope_errors=persist_scope_errors,
+        )
         invalid_items = fetch_summary_of_broken_items(upload_id)
         return validated_dataframe, invalid_items
 
-    def _validate_payment_details_rows(self, dataframe, validated_dataframe):
+    def _validate_payment_details_rows(
+        self,
+        dataframe,
+        validated_dataframe,
+        detect_scope_errors=False,
+    ):
         if not has_payment_details_columns(dataframe.columns):
             return
 
@@ -1094,6 +1125,28 @@ class IndividualImportService:
                 raw_form_numbers.add(form_number)
 
         matches_by_form_number = self._find_payment_details_recipients(raw_form_numbers)
+        scope_error_form_numbers = set()
+        if detect_scope_errors:
+            unmatched_form_numbers = {
+                form_number
+                for form_number in rows_by_form_number
+                if (
+                    len(matches_by_form_number.get(form_number, [])) != 1
+                    or matches_by_form_number[form_number][0][1] is None
+                )
+            }
+            if unmatched_form_numbers:
+                unscoped_matches = self._find_payment_details_recipients(
+                    raw_form_numbers,
+                    enforce_user_scope=False,
+                )
+                scope_error_form_numbers = {
+                    form_number
+                    for form_number, matches in unscoped_matches.items()
+                    if form_number in unmatched_form_numbers
+                    and len(matches) == 1
+                    and matches[0][1] is not None
+                }
         matched_groups = {
             group.id: group
             for matches in matches_by_form_number.values()
@@ -1108,6 +1161,18 @@ class IndividualImportService:
                 is_deleted=False,
                 individual__is_deleted=False,
             ).select_related("individual")
+        }
+        source_ids = [
+            field_validation["row"].get("id")
+            for field_validation in validated_dataframe
+            if field_validation["row"].get("id")
+        ]
+        sources_by_id = {
+            str(source.id): source
+            for source in IndividualDataSource.objects.filter(
+                id__in=source_ids,
+                is_deleted=False,
+            )
         }
 
         for field_validation in validated_dataframe:
@@ -1183,6 +1248,8 @@ class IndividualImportService:
                     "The form_number does not identify exactly one household with a current primary recipient "
                     "in your permitted district.",
                 )
+                if normalized_form_number in scope_error_form_numbers:
+                    field_validation["scope_error"] = True
                 continue
 
             group, recipient = recipient_matches[0]
@@ -1210,47 +1277,62 @@ class IndividualImportService:
             if submitted_id and submitted_id.casefold() != str(recipient.id).casefold():
                 reject("ID", "The supplied Individual ID does not match the primary recipient for this form_number.")
 
+            has_errors = any(
+                not value.get("success", False) and not value.get("warning")
+                for value in validations.values()
+            )
+            if has_errors:
+                continue
+
             current_primary = current_primary_by_group.get(group.id)
             current_individual = current_primary.individual if current_primary else None
             if current_individual is None or current_individual.id != recipient.id:
-                has_errors = any(
-                    not value.get("success", False) and not value.get("warning")
-                    for value in validations.values()
+                old_recipient = (
+                    _recipient_identity_summary(current_individual)
+                    if current_individual else None
                 )
-                if not has_errors:
-                    old_recipient = (
-                        _recipient_identity_summary(current_individual)
-                        if current_individual else None
-                    )
-                    new_recipient = _recipient_identity_summary(
-                        recipient,
-                        national_id=nid,
-                    )
-                    old_name = old_recipient["name"] if old_recipient else "No current primary recipient"
-                    validations["primary_recipient_change"] = {
-                        "field_name": "primary_recipient",
-                        "success": True,
-                        "warning": True,
-                        "note": (
-                            "Approval will change the primary recipient from "
-                            f"{old_name} to {new_recipient['name']}."
-                        ),
-                        "details": {
-                            "form_number": form_number,
-                            "current_recipient": old_recipient,
-                            "proposed_recipient": new_recipient,
-                        },
-                    }
+                new_recipient = _recipient_identity_summary(
+                    recipient,
+                    national_id=nid,
+                )
+                old_name = old_recipient["name"] if old_recipient else "No current primary recipient"
+                validations["primary_recipient_change"] = {
+                    "field_name": "primary_recipient",
+                    "success": True,
+                    "warning": True,
+                    "note": (
+                        "Approval will change the primary recipient from "
+                        f"{old_name} to {new_recipient['name']}."
+                    ),
+                    "details": {
+                        "form_number": form_number,
+                        "current_recipient": old_recipient,
+                        "proposed_recipient": new_recipient,
+                    },
+                }
 
             row["ID"] = str(recipient.id)
             source_id = row.get("id")
             if source_id:
-                source = IndividualDataSource.objects.filter(id=source_id, is_deleted=False).first()
-                if source and _import_text((source.json_ext or {}).get("ID")) != str(recipient.id):
-                    source.json_ext = {**(source.json_ext or {}), "ID": str(recipient.id)}
-                    source.save(user=self.user)
+                source = sources_by_id.get(str(source_id))
+                if source:
+                    linkage = {
+                        "ID": str(recipient.id),
+                    }
+                    linkage.update({
+                        key: _import_text(row.get(key))
+                        for key in ("household_id", "validation_batch_id", "validation_row_id")
+                        if key in row
+                    })
+                    if any((source.json_ext or {}).get(key) != value for key, value in linkage.items()):
+                        source.json_ext = {**(source.json_ext or {}), **linkage}
+                        source.save(user=self.user)
 
-    def _find_payment_details_recipients(self, requested_form_numbers):
+    def _find_payment_details_recipients(
+        self,
+        requested_form_numbers,
+        enforce_user_scope=True,
+    ):
         if not requested_form_numbers:
             return {}
 
@@ -1282,7 +1364,8 @@ class IndividualImportService:
                 to_attr="payment_details_primary_memberships",
             )
         ).distinct()
-        groups = Group.get_queryset(groups, self.user)
+        if enforce_user_scope:
+            groups = Group.get_queryset(groups, self.user)
 
         matches = {}
         for group in groups:
@@ -1441,7 +1524,11 @@ class IndividualImportService:
             upload.save(username=self.user.login_name)
             return upload
 
-    def save_validation_error_in_data_source_bulk(self, validated_dataframe):
+    def save_validation_error_in_data_source_bulk(
+        self,
+        validated_dataframe,
+        persist_scope_errors=True,
+    ):
         data_sources_to_update = []
 
         for field_validation in validated_dataframe:
@@ -1450,6 +1537,13 @@ class IndividualImportService:
             warning_fields = []
 
             for key, value in field_validation['validations'].items():
+                if (
+                    not persist_scope_errors
+                    and field_validation.get("scope_error")
+                    and key == "payment_details_form_number"
+                    and "permitted district" in (value.get("note") or "")
+                ):
+                    continue
                 result = {
                     "field_name": value.get('field_name'),
                     "note": value.get('note'),
