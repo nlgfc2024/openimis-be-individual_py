@@ -238,10 +238,7 @@ class IndividualGQLType(DjangoObjectType):
     payment_details = graphene.Field(KycPaymentDetailsGQLType)
 
     def resolve_json_ext(self, info):
-        return _sanitize_history_json_ext(
-            self.json_ext,
-            has_kyc_payment_details_access(info.context.user),
-        )
+        return _json_ext_without_payment_details(self.json_ext)
 
     def resolve_payment_details(self, info):
         return _payment_details_for_user(self.json_ext, info.context.user)

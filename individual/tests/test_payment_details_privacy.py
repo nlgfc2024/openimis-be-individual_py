@@ -10,6 +10,7 @@ from individual.data_source import all_payment_details_fields
 from individual.gql_queries import (
     GroupDataSourceGQLType,
     IndividualDataSourceGQLType,
+    IndividualGQLType,
     _history_changes_between,
     _json_ext_without_payment_details,
     _payment_details_for_user,
@@ -64,6 +65,18 @@ class PaymentDetailsPrivacyTest(SimpleTestCase):
 
         self.assertEqual(individual_result, {"national_id": "NID-001"})
         self.assertEqual(group_result, {"national_id": "NID-001"})
+
+    def test_individual_json_ext_keeps_national_id_outside_history_audit(self):
+        source = SimpleNamespace(json_ext={
+            "account_number": "001234",
+            "national_id": "NID-001",
+        })
+        info = SimpleNamespace(context=SimpleNamespace(user=Mock()))
+
+        self.assertEqual(
+            IndividualGQLType.resolve_json_ext(source, info),
+            {"national_id": "NID-001"},
+        )
 
     def test_payment_details_field_requires_its_permission(self):
         json_ext = {"account_number": "001234", "bank": "TNM Mpamba"}
