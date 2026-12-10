@@ -1,18 +1,93 @@
 import logging
 
+from django.db import transaction
+from django.utils import timezone
+
 from core.models import User
 from individual.workflows.utils import SqlProcedurePythonWorkflow
 from individual.services import IndividualImportService
-from individual.models import IndividualDataSource
+from individual.data_source import KYC_HISTORY_BASELINE_REASON
+from individual.models import Individual, IndividualDataSource
 from individual.workflows.base_individual_update import _validate_kyc_details_file, is_kyc_details_upload
 
 logger = logging.getLogger(__name__)
 
 
+def _kyc_individual_ids(upload_uuid, accepted):
+    source_json_exts = IndividualDataSource.objects.filter(
+        upload_id=upload_uuid,
+        id__in=accepted,
+        is_deleted=False,
+    ).values_list("json_ext", flat=True)
+    individual_ids = set()
+    for json_ext in source_json_exts:
+        if not isinstance(json_ext, dict):
+            continue
+        individual_id = json_ext.get("ID")
+        if individual_id is not None and str(individual_id).strip():
+            individual_ids.add(str(individual_id).strip())
+    return sorted(individual_ids)
+
+
+def _individual_history_values(individual):
+    excluded_fields = {"date_updated", "user_updated", "version"}
+    return {
+        field.attname: getattr(individual, field.attname)
+        for field in individual._meta.concrete_fields
+        if field.name not in excluded_fields
+    }
+
+
+def _create_kyc_history_records(previous_individuals, user):
+    current_individuals = Individual.objects.filter(
+        id__in=previous_individuals.keys(),
+    ).in_bulk()
+    history_model = Individual.history.model
+    history_field_names = {
+        field.attname for field in history_model._meta.fields
+    }
+    history_date = timezone.now()
+    history_records = []
+
+    def historical_copy(individual, reason, updated_by=None):
+        values = {
+            field.attname: getattr(individual, field.attname)
+            for field in Individual._meta.concrete_fields
+            if field.attname in history_field_names
+        }
+        values.update({
+            "history_change_reason": reason,
+            "history_date": history_date,
+            "history_type": "~",
+            "history_user_id": user.id,
+        })
+        if updated_by and "user_updated_id" in history_field_names:
+            values["user_updated_id"] = updated_by
+        return history_model(**values)
+
+    for individual_id, previous in previous_individuals.items():
+        current = current_individuals.get(individual_id)
+        if current is None or (
+            _individual_history_values(previous)
+            == _individual_history_values(current)
+        ):
+            continue
+        history_records.append(
+            historical_copy(previous, KYC_HISTORY_BASELINE_REASON)
+        )
+        history_records.append(
+            historical_copy(current, "KYC details update", user.id)
+        )
+
+    if history_records:
+        history_model.objects.bulk_create(history_records)
+
+
 def process_update_valid_individuals_workflow(user_uuid, upload_uuid, accepted=None):
     user = User.objects.get(id=user_uuid)
     service = SqlProcedurePythonWorkflow(upload_uuid, user_uuid, accepted)
-    if is_kyc_details_upload(upload_uuid):
+    is_kyc_upload = is_kyc_details_upload(upload_uuid)
+    if is_kyc_upload:
         if not isinstance(accepted, list):
             accepted = list(
                 IndividualDataSource.objects.filter(
@@ -44,10 +119,22 @@ def process_update_valid_individuals_workflow(user_uuid, upload_uuid, accepted=N
         ]
     else:
         service.validate_dataframe_headers(True)
-    if isinstance(accepted, list):
-        service.execute(upload_sql_partial, [upload_uuid, user_uuid, accepted])
-    else:
-        service.execute(upload_sql, [upload_uuid, user_uuid])
+    kyc_individual_ids = (
+        _kyc_individual_ids(upload_uuid, accepted)
+        if is_kyc_upload
+        else []
+    )
+    # This workflow writes Individuals with SQL, bypassing simple-history signals.
+    with transaction.atomic():
+        previous_individuals = Individual.objects.filter(
+            id__in=kyc_individual_ids,
+        ).in_bulk()
+        if isinstance(accepted, list):
+            service.execute(upload_sql_partial, [upload_uuid, user_uuid, accepted])
+        else:
+            service.execute(upload_sql, [upload_uuid, user_uuid])
+        if kyc_individual_ids:
+            _create_kyc_history_records(previous_individuals, user)
     import_service = IndividualImportService(user)
     if is_kyc_details_upload(upload_uuid):
         import_service.synchronize_kyc_primary_recipients(upload_uuid, accepted)

@@ -8,6 +8,9 @@ from individual.models import (
     IndividualDataUploadRecords,
 )
 from individual.workflows.base_individual_update import process_update_individuals_workflow, update_sql
+from individual.workflows.individual_update_valid import (
+    _create_kyc_history_records,
+)
 from individual.tests.test_helpers import create_test_village, create_individual
 from opensearch_reports.service import BaseSyncDocument
 from unittest.mock import patch
@@ -141,6 +144,39 @@ class ProcessUpdateIndividualsWorkflowTest(TestCase):
 
         individual2_from_db = Individual.objects.get(id=self.individual2.id)
         self.assertNotEqual(individual2_from_db.first_name, self.individual2_updated_first_name)
+
+    def test_kyc_history_records_capture_raw_sql_old_and_new_values(self):
+        self.individual1.json_ext.update({
+            "account_number": "001234",
+            "bank": "Old Bank",
+        })
+        self.individual1.save(user=self.user)
+        previous = Individual.objects.get(id=self.individual1.id)
+
+        Individual.objects.filter(id=self.individual1.id).update(
+            json_ext={
+                "national_id": "NID-NEW",
+                "account_number": "009876",
+                "bank": "New Bank",
+            },
+        )
+
+        _create_kyc_history_records({previous.id: previous}, self.user)
+
+        history_model = Individual.history.model
+        baseline = history_model.objects.get(
+            id=self.individual1.id,
+            history_change_reason="KYC audit baseline",
+        )
+        updated = history_model.objects.get(
+            id=self.individual1.id,
+            history_change_reason="KYC details update",
+        )
+        self.assertEqual(baseline.json_ext["account_number"], "001234")
+        self.assertEqual(updated.json_ext["account_number"], "009876")
+        self.assertEqual(baseline.json_ext["national_id"], "NID-KEEP")
+        self.assertEqual(updated.json_ext["national_id"], "NID-NEW")
+        self.assertEqual(updated.history_user_id, self.user.id)
 
     @patch('individual.apps.IndividualConfig.enable_maker_checker_for_individual_update', False)
     @skipIf(

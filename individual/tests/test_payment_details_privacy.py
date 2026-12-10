@@ -10,8 +10,10 @@ from individual.data_source import all_payment_details_fields
 from individual.gql_queries import (
     GroupDataSourceGQLType,
     IndividualDataSourceGQLType,
+    _history_changes_between,
     _json_ext_without_payment_details,
     _payment_details_for_user,
+    _sanitize_history_json_ext,
 )
 from individual.schema import Query, patch_details
 
@@ -76,6 +78,66 @@ class PaymentDetailsPrivacyTest(SimpleTestCase):
                 _payment_details_for_user(json_ext, user),
                 {"account_number": "001234", "bank": "TNM Mpamba"},
             )
+
+    def test_history_changes_gate_national_id_and_payment_values(self):
+        fields = [SimpleNamespace(name="first_name", attname="first_name")]
+        previous = SimpleNamespace(
+            _meta=SimpleNamespace(fields=fields),
+            first_name="Alex",
+            json_ext={
+                "national_id": "NID-OLD",
+                "account_number": "001234",
+                "bank": "Old Bank",
+            },
+        )
+        current = SimpleNamespace(
+            _meta=SimpleNamespace(fields=fields),
+            first_name="Alexandra",
+            json_ext={
+                "national_id": "NID-NEW",
+                "account_number": "009876",
+                "bank": "New Bank",
+            },
+        )
+        user = Mock()
+
+        with patch.object(IndividualConfig, "gql_kyc_payment_details_perms", ["159006"]):
+            user.has_perms.return_value = False
+            restricted_changes = _history_changes_between(previous, current, user)
+            self.assertEqual(
+                [change["field"] for change in restricted_changes],
+                ["first_name"],
+            )
+
+            user.has_perms.return_value = True
+            authorized_changes = _history_changes_between(previous, current, user)
+
+        authorized_fields = {change["field"] for change in authorized_changes}
+        self.assertIn("json_ext.national_id", authorized_fields)
+        self.assertIn("json_ext.account_number", authorized_fields)
+        self.assertIn("json_ext.bank", authorized_fields)
+
+    def test_history_json_ext_redacts_kyc_values_without_permission(self):
+        json_ext = {
+            "national_id": "NID-001",
+            "account_number": "001234",
+            "household": {
+                "bank": "TNM Mpamba",
+                "district": "North",
+            },
+        }
+
+        self.assertEqual(
+            _sanitize_history_json_ext(json_ext, False),
+            {"household": {"district": "North"}},
+        )
+        self.assertEqual(
+            _sanitize_history_json_ext(json_ext, True),
+            {
+                "national_id": "NID-001",
+                "household": {"district": "North"},
+            },
+        )
 
     def test_import_data_source_payment_details_requires_its_permission(self):
         source = SimpleNamespace(json_ext={
