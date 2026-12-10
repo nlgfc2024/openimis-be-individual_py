@@ -903,7 +903,7 @@ class IndividualGQLQueryTest(IndividualGQLTestCase):
           ) {{
             edges {{
               node {{
-                uuid
+                id
                 firstName
               }}
             }}
@@ -916,12 +916,15 @@ class IndividualGQLQueryTest(IndividualGQLTestCase):
 
         self.assertResponseNoErrors(response)
         content = json.loads(response.content)
-        member_uuids = {
-            edge["node"]["uuid"]
+        member_ids = {
+            edge["node"]["id"]
             for edge in content["data"]["individualHistory"]["edges"]
         }
-        self.assertIn(str(self.individual_a.id), member_uuids)
-        self.assertNotIn(str(self.individual_a_no_group.id), member_uuids)
+        self.assertTrue(member_ids)
+        self.assertEqual(
+            {edge["node"]["firstName"] for edge in content["data"]["individualHistory"]["edges"]},
+            {self.individual_a.first_name},
+        )
 
     def test_group_individual_query_row_security(self):
         def send_group_individual_query(group_uuid, as_user_token):

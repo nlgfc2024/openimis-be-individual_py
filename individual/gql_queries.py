@@ -238,7 +238,10 @@ class IndividualGQLType(DjangoObjectType):
     payment_details = graphene.Field(KycPaymentDetailsGQLType)
 
     def resolve_json_ext(self, info):
-        return _json_ext_without_payment_details(self.json_ext)
+        return _sanitize_history_json_ext(
+            self.json_ext,
+            has_kyc_payment_details_access(info.context.user),
+        )
 
     def resolve_payment_details(self, info):
         return _payment_details_for_user(self.json_ext, info.context.user)
@@ -265,9 +268,12 @@ class IndividualGQLType(DjangoObjectType):
 
 
 class IndividualHistoryGQLType(DjangoObjectType):
-    uuid = graphene.String(source='uuid')
+    uuid = graphene.String()
     user_updated = graphene.Field(UserGQLType)
     changes = graphene.List(HistoryChangeGQLType)
+
+    def resolve_uuid(self, info):
+        return str(self.id)
 
     def resolve_json_ext(self, info):
         return _sanitize_history_json_ext(
@@ -432,10 +438,13 @@ class GroupGQLType(DjangoObjectType):
 
 
 class GroupHistoryGQLType(DjangoObjectType):
-    uuid = graphene.String(source='uuid')
+    uuid = graphene.String()
     user_updated = graphene.Field(UserGQLType)
     head = graphene.Field(IndividualGQLType)
     changes = graphene.List(HistoryChangeGQLType)
+
+    def resolve_uuid(self, info):
+        return str(self.id)
 
     def resolve_json_ext(self, info):
         return _sanitize_history_json_ext(

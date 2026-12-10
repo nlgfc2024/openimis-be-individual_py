@@ -459,6 +459,10 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
         query = query.exclude(
             history_change_reason=KYC_HISTORY_BASELINE_REASON,
         )
+        Query._check_permissions(
+            info.context.user,
+            IndividualConfig.gql_individual_search_perms,
+        )
         group_id = kwargs.get("groupId")
         if group_id:
             Query._check_permissions(
@@ -471,11 +475,6 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
             ).filter(id=group_id).exists():
                 return query.none()
             query = _filter_individual_history_by_group(query, group_id)
-        else:
-            Query._check_permissions(
-                info.context.user,
-                IndividualConfig.gql_individual_search_perms,
-            )
         return gql_optimizer.query(query, info)
 
     def resolve_individual_data_source(self, info, **kwargs):
