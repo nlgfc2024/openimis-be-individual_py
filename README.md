@@ -80,7 +80,7 @@ Benefit Plan.
 * gql_individual_create_perms: required rights to call createIndividual GraphQL Mutation (default: ["159002"])
 * gql_individual_update_perms: required rights to call updateIndividual GraphQL Mutation (default: ["159003"])
 * gql_individual_delete_perms: required rights to call deleteIndividual GraphQL Mutation (default: ["159004"])
-* gql_kyc_payment_details_perms: required rights to query Individual paymentDetails (default: ["159006"])
+* gql_kyc_payment_details_perms: required rights to query Individual paymentDetails and view sensitive KYC audit changes (default: ["159006"])
 * gql_group_search_perms: required rights to call group GraphQL Mutation (default: ["180001"])
 * gql_group_create_perms: required rights to call createGroup and addIndividualToGroup and createGroupIndividuals GraphQL Mutation (default: ["180002"])
 * gql_group_update_perms: required rights to call updateGroup and editIndividualInGroup GraphQL Mutation (default: ["180003"])
@@ -138,12 +138,16 @@ Payment details can only be created or changed through the approved KYC
 workflow; generic Individual edits and imports cannot change them.
 
 The `paymentDetails` GraphQL field, including KYC upload-task previews, is
-permission-gated by `gql_kyc_payment_details_perms`. General `jsonExt` responses
-and generic exports omit payment details. Explicit account columns in a
-phase-scoped, primary-recipient group export also require this right. The
-migration grants right `159006` only to the IMIS administrator role when that
-role exists. Explicitly grant the right to every other role that needs to view
-payment details, including KYC review and approval roles.
+permission-gated by `gql_kyc_payment_details_perms`. The same right controls
+National ID and payment-detail old/new values in Individual and household
+change logs. General `jsonExt` responses and generic exports omit payment
+details. Explicit account columns in a phase-scoped, primary-recipient group
+export also require this right. The migration grants right `159006` only to the
+IMIS administrator role when that role exists. Explicitly grant the right to
+every other role that needs to view payment details or sensitive KYC audit
+values, including KYC review and approval roles. KYC changes approved after
+this history capture is deployed record old and new snapshots; earlier raw-SQL
+KYC updates do not have recoverable field-level history.
 
 
 ## Additional Field Definition

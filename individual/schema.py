@@ -19,7 +19,10 @@ from core.schema import OrderedDjangoFilterConnectionField
 from core.services import wait_for_mutation
 from core.utils import append_validity_filter, is_valid_uuid
 from individual.apps import IndividualConfig
-from individual.data_source import SUPPORTED_KYC_PAYMENT_FIELDS
+from individual.data_source import (
+    KYC_HISTORY_BASELINE_REASON,
+    SUPPORTED_KYC_PAYMENT_FIELDS,
+)
 from individual.gql_mutations import CreateIndividualMutation, UpdateIndividualMutation, DeleteIndividualMutation, \
     CreateGroupMutation, UpdateGroupMutation, DeleteGroupMutation, CreateGroupIndividualMutation, \
     UpdateGroupIndividualMutation, DeleteGroupIndividualMutation, \
@@ -56,6 +59,56 @@ def _require_benefit_plan_access(user, benefit_plan_id):
             is_deleted=False,
         ).exists():
             raise PermissionDenied("Benefit Plan does not exist.")
+
+
+def _group_membership_history_intervals(group_id):
+    membership_ids = GroupIndividual.history.filter(
+        group_id=group_id,
+    ).values_list("id", flat=True).distinct()
+    membership_history = GroupIndividual.history.filter(
+        id__in=membership_ids,
+    ).order_by("history_date", "history_id")
+
+    active_memberships = {}
+    intervals = []
+    for history in membership_history:
+        membership_id = history.id
+        previous = active_memberships.get(membership_id)
+        active = (
+            history.history_type != "-"
+            and not history.is_deleted
+            and str(history.group_id) == str(group_id)
+            and history.individual_id
+        )
+
+        if previous and (
+            not active or previous[0] != history.individual_id
+        ):
+            intervals.append((previous[0], previous[1], history.history_date))
+            del active_memberships[membership_id]
+            previous = None
+
+        if active and previous is None:
+            active_memberships[membership_id] = (
+                history.individual_id,
+                history.history_date,
+            )
+
+    intervals.extend(
+        (individual_id, start, None)
+        for individual_id, start in active_memberships.values()
+    )
+    return intervals
+
+
+def _filter_individual_history_by_group(query, group_id):
+    membership_filter = Q(pk__in=[])
+    for individual_id, start, end in _group_membership_history_intervals(group_id):
+        interval = Q(id=individual_id, history_date__gte=start)
+        if end:
+            interval &= Q(history_date__lt=end)
+        membership_filter |= interval
+    return query.filter(membership_filter)
 
 
 def patch_details(data_df: pd.DataFrame):
@@ -402,9 +455,27 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
             wait_for_mutation(client_mutation_id)
             filters.append(Q(mutations__mutation__client_mutation_id=client_mutation_id))
 
-        Query._check_permissions(info.context.user,
-                                 IndividualConfig.gql_individual_search_perms)
         query = Individual.history.filter(*filters)
+        query = query.exclude(
+            history_change_reason=KYC_HISTORY_BASELINE_REASON,
+        )
+        group_id = kwargs.get("groupId")
+        if group_id:
+            Query._check_permissions(
+                info.context.user,
+                IndividualConfig.gql_group_search_perms,
+            )
+            if not is_valid_uuid(group_id) or not Group.get_queryset(
+                None,
+                info.context.user,
+            ).filter(id=group_id).exists():
+                return query.none()
+            query = _filter_individual_history_by_group(query, group_id)
+        else:
+            Query._check_permissions(
+                info.context.user,
+                IndividualConfig.gql_individual_search_perms,
+            )
         return gql_optimizer.query(query, info)
 
     def resolve_individual_data_source(self, info, **kwargs):
