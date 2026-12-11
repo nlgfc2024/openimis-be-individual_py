@@ -1,13 +1,17 @@
+import json
+
 import graphene
 from django.contrib.auth.models import AnonymousUser
-from django.db.models import Prefetch
+from django.db.models import Prefetch, Q
 from graphene_django import DjangoObjectType
 import graphene_django_optimizer as gql_optimizer
 
 from core import prefix_filterset, ExtendedConnection
 from core.gql_queries import UserGQLType
 from individual.apps import IndividualConfig
-from individual.data_source import SUPPORTED_KYC_PAYMENT_FIELDS
+from individual.data_source import (
+    SUPPORTED_KYC_PAYMENT_FIELDS,
+)
 from individual.models import Individual, IndividualDataSource, Group, GroupIndividual, \
     IndividualDataSourceUpload, IndividualDataUploadRecords, GroupDataSource
 from individual.primary_recipients import authoritative_primary_worker_memberships
@@ -99,6 +103,106 @@ def _json_ext_without_payment_details(json_ext):
     }
 
 
+KYC_IDENTITY_FIELDS = frozenset({"national_id", "national_id_type", "nid"})
+HISTORY_METADATA_FIELDS = frozenset({
+    "date_created",
+    "date_updated",
+    "history_change_reason",
+    "history_date",
+    "history_id",
+    "history_type",
+    "history_user",
+    "id",
+    "user_created",
+    "user_updated",
+    "version",
+})
+
+
+def _is_sensitive_kyc_path(path):
+    parts = path.replace("[", ".").replace("]", "").split(".")
+    return any(
+        part in SUPPORTED_KYC_PAYMENT_FIELDS or part in KYC_IDENTITY_FIELDS
+        for part in parts
+    )
+
+
+def _sanitize_history_json_ext(value, can_view_kyc):
+    if isinstance(value, dict):
+        return {
+            key: _sanitize_history_json_ext(item, can_view_kyc)
+            for key, item in value.items()
+            if key not in SUPPORTED_KYC_PAYMENT_FIELDS
+            and (can_view_kyc or key not in KYC_IDENTITY_FIELDS)
+        }
+    if isinstance(value, list):
+        return [_sanitize_history_json_ext(item, can_view_kyc) for item in value]
+    return value
+
+
+def _flatten_history_json(value, path):
+    if isinstance(value, dict) and value:
+        flattened = {}
+        for key, item in value.items():
+            flattened.update(_flatten_history_json(item, f"{path}.{key}"))
+        return flattened
+    if isinstance(value, list) and value:
+        flattened = {}
+        for index, item in enumerate(value):
+            flattened.update(_flatten_history_json(item, f"{path}[{index}]"))
+        return flattened
+    return {path: value}
+
+
+def _history_values(record):
+    values = {}
+    for field in record._meta.fields:
+        if field.name in HISTORY_METADATA_FIELDS or field.name == "json_ext":
+            continue
+        values[field.name] = getattr(record, field.attname)
+
+    json_ext = record.json_ext if isinstance(record.json_ext, dict) else {}
+    for key, value in json_ext.items():
+        values.update(_flatten_history_json(value, f"json_ext.{key}"))
+    return values
+
+
+def _format_history_value(value):
+    if value is None:
+        return None
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, sort_keys=True, default=str)
+    return str(value)
+
+
+def _history_changes_between(previous, current, user):
+    can_view_kyc = has_kyc_payment_details_access(user)
+    old_values = _history_values(previous) if previous else {}
+    new_values = _history_values(current)
+    changes = []
+    for field in sorted(old_values.keys() | new_values.keys()):
+        if not can_view_kyc and _is_sensitive_kyc_path(field):
+            continue
+        old_value = old_values.get(field)
+        new_value = new_values.get(field)
+        if old_value == new_value:
+            continue
+        changes.append({
+            "field": field,
+            "old_value": _format_history_value(old_value),
+            "new_value": _format_history_value(new_value),
+        })
+    return changes
+
+
+def _history_changes(record, user):
+    previous = record.__class__.objects.filter(id=record.id).filter(
+        Q(history_date__lt=record.history_date)
+        | Q(history_date=record.history_date, history_id__lt=record.history_id)
+    ).order_by("-history_date", "-history_id").first()
+    return _history_changes_between(previous, record, user)
+
+
 def _payment_details_for_user(json_ext, user):
     if not has_kyc_payment_details_access(user) or not isinstance(json_ext, dict):
         return None
@@ -121,6 +225,12 @@ class KycPaymentDetailsGQLType(graphene.ObjectType):
     account_name = graphene.String()
     bank = graphene.String()
     payment_provider_code = graphene.String()
+
+
+class HistoryChangeGQLType(graphene.ObjectType):
+    field = graphene.String(required=True)
+    old_value = graphene.String()
+    new_value = graphene.String()
 
 
 class IndividualGQLType(DjangoObjectType):
@@ -155,14 +265,24 @@ class IndividualGQLType(DjangoObjectType):
 
 
 class IndividualHistoryGQLType(DjangoObjectType):
-    uuid = graphene.String(source='uuid')
+    uuid = graphene.String()
     user_updated = graphene.Field(UserGQLType)
+    changes = graphene.List(HistoryChangeGQLType)
+
+    def resolve_uuid(self, info):
+        return str(self.id)
 
     def resolve_json_ext(self, info):
-        return _json_ext_without_payment_details(self.json_ext)
+        return _sanitize_history_json_ext(
+            self.json_ext,
+            has_kyc_payment_details_access(info.context.user),
+        )
+
+    def resolve_changes(self, info):
+        return _history_changes(self, info.context.user)
 
     def resolve_user_updated(self, info):
-        return self.user_updated
+        return self.user_updated or self.history_user
 
     class Meta:
         model = Individual.history.model
@@ -315,12 +435,22 @@ class GroupGQLType(DjangoObjectType):
 
 
 class GroupHistoryGQLType(DjangoObjectType):
-    uuid = graphene.String(source='uuid')
+    uuid = graphene.String()
     user_updated = graphene.Field(UserGQLType)
     head = graphene.Field(IndividualGQLType)
+    changes = graphene.List(HistoryChangeGQLType)
+
+    def resolve_uuid(self, info):
+        return str(self.id)
 
     def resolve_json_ext(self, info):
-        return _json_ext_without_payment_details(self.json_ext)
+        return _sanitize_history_json_ext(
+            self.json_ext,
+            has_kyc_payment_details_access(info.context.user),
+        )
+
+    def resolve_changes(self, info):
+        return _history_changes(self, info.context.user)
 
     def resolve_head(self, info):
         return Individual.objects.filter(
@@ -330,7 +460,7 @@ class GroupHistoryGQLType(DjangoObjectType):
         ).first()
 
     def resolve_user_updated(self, info):
-        return self.user_updated
+        return self.user_updated or self.history_user
 
     class Meta:
         model = Group.history.model

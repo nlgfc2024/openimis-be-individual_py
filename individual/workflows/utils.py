@@ -124,9 +124,8 @@ class SqlProcedurePythonWorkflow(BasePythonWorkflowExecutor):
         try:
             self._execute_sql_logic(sql, params)
         except ProgrammingError as e:
-            # The exception on procedure execution is handled by the procedure itself.
             logger.log(logging.WARNING, F'Error during individuals upload workflow, details:\n{str(e)}')
-            return
+            raise PythonWorkflowHandlerException(str(e))
         except Exception as e:
             raise PythonWorkflowHandlerException(str(e))
 

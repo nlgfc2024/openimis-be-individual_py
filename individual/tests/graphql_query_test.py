@@ -891,6 +891,41 @@ class IndividualGQLQueryTest(IndividualGQLTestCase):
             content = json.loads(response.content)
             self.assertEqual(content['data']['individualHistory']['totalCount'], 0)
 
+    def test_individual_history_can_be_scoped_to_household_membership(self):
+        self.individual_a.json_ext["national_id"] = "NID-AFTER-JOINING"
+        self.individual_a.save(user=self.admin_user)
+
+        query_str = f'''query {{
+          individualHistory(
+            groupId: "{self.group_a.id}",
+            first: 10,
+            orderBy: ["-dateUpdated"]
+          ) {{
+            edges {{
+              node {{
+                id
+                firstName
+              }}
+            }}
+          }}
+        }}'''
+        response = self.query(
+            query_str,
+            headers={"HTTP_AUTHORIZATION": f"Bearer {self.admin_token}"},
+        )
+
+        self.assertResponseNoErrors(response)
+        content = json.loads(response.content)
+        member_ids = {
+            edge["node"]["id"]
+            for edge in content["data"]["individualHistory"]["edges"]
+        }
+        self.assertTrue(member_ids)
+        self.assertEqual(
+            {edge["node"]["firstName"] for edge in content["data"]["individualHistory"]["edges"]},
+            {self.individual_a.first_name},
+        )
+
     def test_group_individual_query_row_security(self):
         def send_group_individual_query(group_uuid, as_user_token):
             query_str = f'''query {{

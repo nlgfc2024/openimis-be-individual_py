@@ -8,6 +8,7 @@ from django.db.models.functions import Coalesce, NullIf
 DATA_SOURCE_FIELD = "data_source"
 DEFAULT_DATA_SOURCE = "ubr"
 KYC_DETAILS_WORKFLOW_NAME = "Python KYC Details"
+KYC_HISTORY_BASELINE_REASON = "KYC audit baseline"
 KYC_PAYMENT_DETAILS_FIELDS = (
     "account_number",
     "account_name",
