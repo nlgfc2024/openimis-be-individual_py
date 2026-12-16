@@ -14,6 +14,7 @@ if 'opensearch_reports' in apps.app_configs:
         GroupIndividual,
         Group
     )
+    from individual.reporting import location_levels
 
     # skip indexing on model update when running unit tests to avoid connection issues
     auto_refresh = not is_unit_test_env
@@ -26,7 +27,13 @@ if 'opensearch_reports' in apps.app_configs:
         last_name = opensearch_fields.KeywordField()
         dob = opensearch_fields.DateField()
         date_created = opensearch_fields.DateField()
-        json_ext = opensearch_fields.ObjectField()
+        # Imports store the PMT score as text; mapped as a number so the dashboards can average it
+        json_ext = opensearch_fields.ObjectField(properties={'household_pmt_score': opensearch_fields.FloatField()})
+        location = opensearch_fields.ObjectField(properties={
+            level: opensearch_fields.ObjectField(properties={
+                'code': opensearch_fields.KeywordField(), 'name': opensearch_fields.KeywordField()})
+            for level in ('district', 'ta', 'gvh', 'village')
+        })
 
         class Index:
             name = 'individual'
@@ -42,6 +49,12 @@ if 'opensearch_reports' in apps.app_configs:
                 'id'
             ]
             queryset_pagination = 5000
+
+        def get_queryset(self, *args, **kwargs):
+            return super().get_queryset(*args, **kwargs).select_related('location__parent__parent__parent')
+
+        def prepare_location(self, instance):
+            return location_levels(instance.location)
 
         def prepare_json_ext(self, instance):
             json_ext_data = instance.json_ext

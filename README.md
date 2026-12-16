@@ -87,6 +87,28 @@ Benefit Plan.
 * gql_group_delete_perms: required rights to call deleteGroup and removeIndividualFromGroup GraphQL Mutation (default: ["180004"])
 
 
+## Individual reports dashboard
+`import_data/individual_overview_dashboard.ndjson` is the dashboard of the Individual reports page: registered
+individuals by gender, age, marital status, disability, fitness for work, wealth quintile and PMT score, with
+District, TA, GVH and Village filters. It reads the `individual` index, whose `location` holds each individual's
+district, TA, GVH and village. Recreate the index first, so the PMT score is mapped as a number and the location as
+keywords, then fill it:
+
+```
+python manage.py opensearch index rebuild individual --force
+python manage.py opensearch document index -i individual --force -p
+```
+
+Import the file in OpenSearch Dashboards (Saved objects → Import), then set the URL of the `Individual` dashboard
+under Dashboards → Manage Dashboards:
+
+```
+app/dashboards#/view/0af560a7-d89c-5b55-8868-7937a9c7cb85?embed=true&hide-filter-bar=true
+```
+
+The file is generated: change `import_data/individual_overview_dashboard.py` and run it to rewrite the file
+(`--import` also uploads it to `--osd-url`). `import_data/dashboard_builder.py` holds the helpers it uses.
+
 ## openIMIS Modules Dependencies
 - core
 
